@@ -21,7 +21,19 @@ cmd("RynoLink", function(a)
   r().link(tonumber(a.args))
 end, "Link this nvim to a pi/prime-agent session (optional arg: pid)", { nargs = "?" })
 cmd("RynoUnlink", function() r().unlink() end, "Remove the manual link; auto-connect by cwd again")
-cmd("RynoDisconnect", function() r().disconnect() end, "Disconnect from the agent")
+cmd("RynoDisconnect", function(a)
+  if a.args ~= "" then
+    local pid = tonumber(a.args)
+    if not pid then
+      return vim.notify("ryno: invalid pid: " .. a.args, vim.log.levels.WARN)
+    end
+    r().disconnect(pid)
+  elseif a.bang then
+    r().disconnect(true)
+  else
+    r().disconnect()
+  end
+end, "Disconnect from agent(s) (! = choose, optional arg: pid)", { bang = true, nargs = "?" })
 cmd("RynoStatus", function() r().info() end, "Show connection status")
 cmd("RynoFindings", function() require("ryno.findings").list() end, "List research/review comments")
 cmd("RynoOpenFinding", function() require("ryno.findings").open() end, "Open review comment in a scrollable popup")

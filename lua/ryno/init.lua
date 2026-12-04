@@ -64,6 +64,7 @@ local defaults = {
 M.config = vim.deepcopy(defaults)
 local conns = {} ---@type table<integer, RynoConn>  pid -> connection (one per matching agent)
 local links = {} ---@type table<integer, boolean>  pids this nvim was manually linked to (exclusive when non-empty)
+local ignored = {} ---@type table<integer, number|boolean>  pids explicitly disconnected (pid -> startedAt or true)
 local timer
 local ready = false
 local auto_connect_paused = false
@@ -129,6 +130,7 @@ end
 
 ---@param desc table
 function M.connect_to(desc)
+  ignored[desc.pid] = nil
   if conns[desc.pid] then
     return
   end
@@ -158,11 +160,14 @@ end
 function M.connect(pick, automatic)
   if not automatic then
     auto_connect_paused = false
+    if not pick then
+      ignored = {}
+    end
   end
   local cwd = (M.config.match_cwd and not pick) and vim.fn.getcwd() or nil
   local found = client.discover(cwd)
-  if next(links) then
-    -- manually linked: only talk to the linked sessions; forget links to sessions that are gone
+  if next(links) or (automatic and next(ignored)) then
+    -- manually linked: only talk to the linked sessions; forget links/ignores for sessions that are gone
     local live = {}
     for _, d in ipairs(client.discover(nil)) do
       live[d.pid] = true
@@ -170,6 +175,11 @@ function M.connect(pick, automatic)
     for pid in pairs(links) do
       if not live[pid] then
         links[pid] = nil
+      end
+    end
+    for pid in pairs(ignored) do
+      if not live[pid] then
+        ignored[pid] = nil
       end
     end
     if next(links) and not pick then
@@ -189,7 +199,16 @@ function M.connect(pick, automatic)
     end
   end
   local list = vim.tbl_filter(function(d)
-    return not conns[d.pid]
+    if conns[d.pid] then
+      return false
+    end
+    if automatic and ignored[d.pid] then
+      if ignored[d.pid] == true or not d.startedAt or ignored[d.pid] == d.startedAt then
+        return false
+      end
+      ignored[d.pid] = nil
+    end
+    return true
   end, found)
   if #list == 0 then
     return next(conns) ~= nil
@@ -267,11 +286,50 @@ function M.unlink()
   M.connect(false)
 end
 
-function M.disconnect()
-  auto_connect_paused = true
-  for _, c in pairs(conns) do
+--- Disconnect from all agents, or from a specific one (`target = true` to pick, or a pid).
+---@param target boolean|integer|nil
+function M.disconnect(target)
+  if target == nil then
+    auto_connect_paused = true
+    ignored = {}
+    for _, c in pairs(conns) do
+      c.close()
+    end
+    return
+  end
+  local function disconnect_one(pid)
+    local c = conns[pid]
+    if not c then
+      notify("not connected to pid " .. tostring(pid), vim.log.levels.WARN)
+      return
+    end
+    ignored[pid] = c.desc.startedAt or true
+    links[pid] = nil
     c.close()
   end
+  if type(target) == "number" then
+    return disconnect_one(target)
+  end
+  if next(conns) == nil then
+    return notify("not connected")
+  end
+  local list = {}
+  for _, c in pairs(conns) do
+    list[#list + 1] = c.desc
+  end
+  table.sort(list, function(x, y)
+    return (x.startedAt or 0) > (y.startedAt or 0)
+  end)
+  vim.ui.select(list, {
+    prompt = "ryno: disconnect from",
+    format_item = function(d)
+      return label(d) .. (links[d.pid] and "  [linked]" or "") .. (d.sessionId and d.sessionId ~= "" and ("  " .. d.sessionId:sub(1, 8)) or "")
+    end,
+  }, function(d)
+    if d then
+      disconnect_one(d.pid)
+    end
+  end)
 end
 
 function M.connected()

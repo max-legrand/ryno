@@ -261,7 +261,7 @@ session (or `:RynoLink <pid>`). That nvim then connects *only* to the linked ses
 sends its reviews to the linked nvim before any other. `:RynoUnlink` goes back to cwd-based auto-connect;
 links are forgotten when the session exits. The statusline shows `ryno⚭` while linked.
 
-Commands: `:RynoLink [pid]` `:RynoUnlink` `:RynoConnect[!]` `:RynoDisconnect` `:RynoStatus` `:RynoAuto` (toggle auto-accept)
+Commands: `:RynoLink [pid]` `:RynoUnlink` `:RynoConnect[!]` `:RynoDisconnect[!|<pid>]` `:RynoStatus` `:RynoAuto` (toggle auto-accept)
 `:RynoAccept` `:RynoReject` `:RynoAcceptAll` `:RynoRejectAll` `:RynoNext` `:RynoPrev` `:RynoSend` `:RynoLayout`.
 Statusline: `require("ryno").status()`. `/ryno-bash review|block|off` changes and persists the bash policy for this Pi session only. Your local install sets the review keys to `<leader>i…` because `<leader>a` is used by Harpoon.
 
