@@ -15,6 +15,9 @@ local defaults = {
   -- "unified": removed and added lines in one buffer; "split": original | proposed in native diff mode.
   -- Switch during a review with keys.layout.
   layout = "unified",
+  -- Pair mode (/ryno-mode pair): agent edits land directly in your buffers. save = write them to disk
+  -- right away (buffers holding your own unsaved changes always ask first); false = leave them unsaved.
+  pair = { save = true },
   ask_reason = false, -- prompt for a reason when rejecting everything
   -- After deciding the last hunk one by one, wait for keys.send instead of sending right away
   -- (accept all / reject all always send immediately).
@@ -34,6 +37,43 @@ local defaults = {
   exclude = nil, -- optional function() -> boolean for custom rules (true = don't auto-connect)
   hl = {}, -- override highlight groups, e.g. { RynoAdd = { bg = "#223322" }, RynoAddText = { bg = "#335533" } }
   -- Buffer-local while visiting files with review comments. Set a key to false to disable it.
+  -- Chat sidebar (:RynoChat): a live mirror of the agent's conversation with a prompt box.
+  chat = {
+    position = "right", -- or "left"
+    width = 0.38, -- fraction of the screen (< 1) or columns
+    input_height = 5,
+    thinking = false, -- show the model's thinking text (dimmed) instead of a "…thinking" line
+    focus = true, -- jump to the prompt box when the sidebar opens
+    start_insert = true,
+    keys = {
+      send = "<C-s>", -- prompt box, normal + insert
+      send_normal = "<CR>", -- prompt box, normal mode
+      abort = "<C-c>", -- stop the agent's current run
+      close = "q",
+      focus_input = "i", -- in the transcript: jump to the prompt box
+      terminal = "T", -- in the transcript: show/hide the terminal of an agent :RynoChat started
+    },
+    -- No agent for this cwd: offer to start one in a hidden terminal (:RynoChatTerm shows its TUI).
+    spawn = {
+      enabled = true,
+      confirm = true, -- ask first
+      cmd = { "pi" }, -- e.g. { "pi", "--model", "sonnet" }
+      env = nil, -- e.g. { RYNO_MODE = "pair" }
+      load_extension = true, -- add `-e <ryno>/extension/ryno.ts` when ryno isn't installed in pi
+      timeout_ms = 30000, -- give up waiting for its socket after this long
+      -- "auto": a Rex pane when this nvim runs in Rex ($REX_BLOCK), else a hidden terminal;
+      -- "rex" or "terminal" to force one.
+      via = "auto",
+      rex = {
+        placement = "split", -- or "tab" (rex run)
+        split = "right", -- right | left | above | below, relative to this nvim's pane
+        ratio = 40, -- percent of the split for the agent
+        focus = false, -- focus the agent's pane when it opens
+        label = "agent",
+        cmd = "rex", -- or a list, e.g. { "rex", "-S", "host" }
+      },
+    },
+  },
   findings_display = "virtual_text", -- "virtual_text" inline blocks or a scrollable "popup"
   findings_popup_position = "center", -- "center" or "above" the source anchor (falls back below)
   findings_keys = {
@@ -62,6 +102,7 @@ local defaults = {
 }
 
 M.config = vim.deepcopy(defaults)
+M._asks = {} ---@type table<string, string>  :RynoAsk id -> location, until the agent acknowledges it
 local conns = {} ---@type table<integer, RynoConn>  pid -> connection (one per matching agent)
 local links = {} ---@type table<integer, boolean>  pids this nvim was manually linked to (exclusive when non-empty)
 local ignored = {} ---@type table<integer, number|boolean>  pids explicitly disconnected (pid -> startedAt or true)
@@ -92,6 +133,23 @@ local function on_msg(c, msg)
       msg._send, msg._conn = c.send, c -- decisions go back to the agent that asked
       review.enqueue(msg)
     end
+  elseif msg.type == "chat" then
+    require("ryno.chat").handle(c, msg)
+  elseif msg.type == "ask_result" then
+    if package.loaded["ryno.chat"] and require("ryno.chat").on_ask_result(msg) then
+      return
+    end
+    local pending = M._asks[msg.id]
+    M._asks[msg.id] = nil
+    if pending then
+      if msg.ok then
+        notify("sent to " .. label(c.desc) .. " (" .. pending .. ")")
+      else
+        notify("the agent could not take the prompt: " .. tostring(msg.error), vim.log.levels.ERROR)
+      end
+    end
+  elseif msg.type == "apply" or msg.type == "buffer" or msg.type == "pair_state" then
+    require("ryno.pair").handle(c, msg, M.config)
   elseif msg.type == "resolved" then
     review.drop(msg.id)
   elseif msg.type == "applied" then
@@ -102,7 +160,7 @@ end
 --- Tell the agent(s) which files we have open and whether the user is active here, so that with
 --- several nvim instances each review goes to the right one (see pickEditors in extension/ryno.ts).
 local function state_msg(active)
-  local files, seen = {}, {}
+  local files, seen, modified = {}, {}, {}
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "" then
       local name = vim.api.nvim_buf_get_name(b)
@@ -112,10 +170,13 @@ local function state_msg(active)
           seen[name] = true
           files[#files + 1] = name
         end
+        if vim.bo[b].modified and #modified < 500 then
+          modified[#modified + 1] = name -- pair mode: the agent reads these from the buffer, not disk
+        end
       end
     end
   end
-  return { type = "editor", cwd = vim.fn.getcwd(), files = files, active = active or nil, linked = next(links) ~= nil, focused = has_focus }
+  return { type = "editor", cwd = vim.fn.getcwd(), files = files, modified = modified, active = active or nil, linked = next(links) ~= nil, focused = has_focus }
 end
 
 local function send_state(active)
@@ -146,10 +207,16 @@ function M.connect_to(desc)
     conns[desc.pid] = nil
     review.drop_conn(c)
     require("ryno.findings").clear(c.desc.pid)
+    if package.loaded["ryno.chat"] then
+      require("ryno.chat").on_close(c)
+    end
     notify(("disconnected from %s%s"):format(label(c.desc), err and (": " .. tostring(err)) or ""), err and vim.log.levels.WARN or nil)
   end, function()
     if conns[desc.pid] == c then
       c.send(state_msg(false))
+      if package.loaded["ryno.chat"] then
+        require("ryno.chat").on_open(c)
+      end
     end
   end)
   conns[desc.pid] = c
@@ -336,6 +403,201 @@ function M.connected()
   return next(conns) ~= nil
 end
 
+--- Send a prompt about lines l1..l2 of the current buffer to an agent, as a user message.
+--- Without `prompt`, ask for one. With several agents connected, linked ones win, else pick.
+---@param l1 integer
+---@param l2 integer
+---@param prompt string|nil
+function M.ask(l1, l2, prompt)
+  local list = {}
+  for pid, c in pairs(conns) do
+    if next(links) == nil or links[pid] then
+      list[#list + 1] = c
+    end
+  end
+  if #list == 0 then
+    return notify("not connected to an agent", vim.log.levels.WARN)
+  end
+  local b = vim.api.nvim_get_current_buf()
+  local name = vim.api.nvim_buf_get_name(b)
+  local lines = vim.api.nvim_buf_get_lines(b, l1 - 1, l2, false)
+  local where = ("%s:%d%s"):format(name ~= "" and vim.fn.fnamemodify(name, ":~:.") or "[No Name]", l1, l2 ~= l1 and ("-" .. l2) or "")
+  local function send(c, text)
+    if not text or text:match("^%s*$") then
+      return notify("empty prompt, nothing sent")
+    end
+    local id = tostring(vim.fn.rand()) .. tostring((vim.uv or vim.loop).hrtime())
+    M._asks[id] = where
+    vim.defer_fn(function()
+      if M._asks[id] then
+        M._asks[id] = nil
+        notify("no answer from " .. label(c.desc) .. "; it may be running an older ryno extension: /reload it in pi", vim.log.levels.WARN)
+      end
+    end, 2000)
+    c.send({
+      type = "ask",
+      id = id,
+      prompt = text,
+      path = name ~= "" and ((vim.uv or vim.loop).fs_realpath(name) or name) or nil,
+      start_line = l1,
+      end_line = l2,
+      filetype = vim.bo[b].filetype,
+      text = table.concat(lines, "\n"),
+      modified = vim.bo[b].modified,
+    })
+  end
+  local function with(c)
+    if prompt and prompt ~= "" then
+      return send(c, prompt)
+    end
+    vim.ui.input({ prompt = "Ask agent about " .. where .. ": " }, function(text)
+      send(c, text)
+    end)
+  end
+  if #list == 1 then
+    return with(list[1])
+  end
+  vim.ui.select(list, { prompt = "ryno: ask which agent", format_item = function(c) return label(c.desc) end }, function(c)
+    if c then
+      with(c)
+    end
+  end)
+end
+
+--- Open (or focus) the chat sidebar. With several agents connected, linked ones win, else pick;
+--- `pick` always asks. `toggle` closes it when it's already open.
+---@param opts {pick?: boolean, toggle?: boolean}|nil
+function M.chat(opts)
+  opts = opts or {}
+  local chat = require("ryno.chat")
+  if opts.toggle and not opts.pick and chat.is_open() then
+    return chat.close()
+  end
+  local list = {}
+  for pid, c in pairs(conns) do
+    if (next(links) == nil or links[pid]) and c.desc.chat ~= false then
+      list[#list + 1] = c
+    end
+  end
+  if #list == 0 and next(conns) == nil and not opts._retried then
+    -- Not connected (auto-connect paused by :RynoDisconnect, or the plugin was reloaded): try once
+    -- like :RynoConnect, then look again when the socket has had a moment to open.
+    if M.connect(false) then
+      return vim.defer_fn(function()
+        M.chat(vim.tbl_extend("force", opts, { _retried = true, toggle = false }))
+      end, 300)
+    end
+  end
+  if #list == 0 and next(conns) == nil and not opts._spawned then
+    local sp = M.config.chat.spawn or {}
+    if sp.enabled ~= false then
+      return M.spawn_for_chat(opts)
+    end
+  end
+  if #list == 0 then
+    return notify(next(conns) and "the connected agent can't stream its chat (pi only)"
+      or ("not connected to an agent (none found for %s; :RynoConnect! picks any, :RynoStatus shows details)"):format(vim.fn.getcwd()), vim.log.levels.WARN)
+  end
+  table.sort(list, function(x, y)
+    return (x.desc.startedAt or 0) > (y.desc.startedAt or 0)
+  end)
+  if not opts.pick then
+    local cur = chat._state().pid
+    for _, c in ipairs(list) do
+      if c.desc.pid == cur then
+        return chat.open(c)
+      end
+    end
+    if #list == 1 then
+      return chat.open(list[1])
+    end
+  end
+  vim.ui.select(list, { prompt = "ryno: chat with", format_item = function(c) return label(c.desc) end }, function(c)
+    if c then
+      chat.open(c)
+    end
+  end)
+end
+
+local spawn_waiting = false
+
+--- No agent here: start one (after asking) in a Rex pane or a hidden terminal, wait for its socket,
+--- then open the chat.
+function M.spawn_for_chat(opts)
+  if spawn_waiting then
+    return notify("the agent is still starting")
+  end
+  local chat = require("ryno.chat")
+  local sp = M.config.chat.spawn or {}
+  local cwd = vim.fn.getcwd()
+  local function go()
+    local known = {}
+    for _, d in ipairs(client.discover(nil)) do
+      known[d.pid] = true
+    end
+    local rex = chat.via_rex()
+    if not chat.spawn(cwd) then
+      return
+    end
+    notify("starting " .. table.concat(chat.spawn_cmd(cwd), " ") .. " in " .. vim.fn.fnamemodify(cwd, ":~") .. (rex and " (Rex pane)" or "") .. "…")
+    local uv = vim.uv or vim.loop
+    local started, shown = uv.now(), false
+    local t = uv.new_timer()
+    spawn_waiting = true
+    local function done()
+      spawn_waiting = false
+      if not t:is_closing() then
+        t:stop()
+        t:close()
+      end
+    end
+    t:start(250, 250, vim.schedule_wrap(function()
+      if t:is_closing() then
+        return
+      end
+      for _, d in ipairs(client.discover(cwd)) do
+        if not known[d.pid] then
+          done()
+          auto_connect_paused = false
+          M.connect_to(d)
+          vim.defer_fn(function()
+            M.chat(vim.tbl_extend("force", opts, { _retried = true, _spawned = true, toggle = false }))
+          end, 300)
+          return
+        end
+      end
+      if not chat.spawned_running() then
+        done()
+        return notify(chat.spawned_error() or "the agent exited before it was ready; :RynoChatTerm shows its output", vim.log.levels.ERROR)
+      end
+      local waited = uv.now() - started
+      if not shown and waited > 5000 then
+        -- probably waiting for input (a trust prompt, a login...): let the user see it
+        shown = true
+        chat.terminal(true)
+        notify("the agent is still starting; answer any prompt in its " .. (rex and "Rex pane" or "terminal"))
+      end
+      if waited > (sp.timeout_ms or 30000) then
+        done()
+        notify("the agent started but never opened its ryno socket (is the extension loaded?); :RynoChatTerm shows it", vim.log.levels.WARN)
+      end
+    end))
+  end
+  if chat.spawned_running() and not chat.via_rex() then
+    return go() -- our hidden terminal is still running; just wait for it again
+  end
+  if sp.confirm == false then
+    return go()
+  end
+  vim.ui.select({ "Start " .. table.concat(chat.spawn_cmd(cwd), " "), "Cancel" }, {
+    prompt = "ryno: no agent for " .. vim.fn.fnamemodify(cwd, ":~") .. ". Start one here?",
+  }, function(_, idx)
+    if idx == 1 then
+      go()
+    end
+  end)
+end
+
 function M.toggle_auto()
   M.config.auto_accept = not M.config.auto_accept
   notify("auto-accept " .. (M.config.auto_accept and "ON" or "off"), M.config.auto_accept and vim.log.levels.WARN or nil)
@@ -453,7 +715,15 @@ function M.setup(opts)
       group = M._state_aug,
       callback = function() ping(true) end,
     })
-    vim.api.nvim_create_autocmd({ "BufAdd", "BufDelete", "BufWipeout", "BufReadPost", "DirChanged" }, {
+    local events = { "BufAdd", "BufDelete", "BufWipeout", "BufReadPost", "DirChanged", "BufWritePost" }
+    -- Pair mode needs to know which buffers are unsaved. BufModifiedSet isn't in every build; the
+    -- (throttled) text-change events cover the same transitions.
+    if vim.fn.exists("##BufModifiedSet") == 1 then
+      events[#events + 1] = "BufModifiedSet"
+    else
+      vim.list_extend(events, { "TextChanged", "TextChangedI" })
+    end
+    vim.api.nvim_create_autocmd(events, {
       group = M._state_aug,
       callback = function() ping(false) end,
     })

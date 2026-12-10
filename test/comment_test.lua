@@ -177,5 +177,43 @@ api.nvim_feedkeys(api.nvim_replace_termcodes("<leader>iu", true, false, true), "
 ok(r.hunks[1].state == "pending", "accepted deletion can be undone from its anchor")
 review.reject_all()
 
+-- 9. Coalesced hunk keeps one accept/reject unit, but collapses identical paired lines into
+--    unhighlighted context rows in unified view.
+cfg.confirm_send = nil
+local coalesced_old = "head\no1\no2\no3\no4\nreturn x(\nok=False,\no5\no6\no7\no8\ntail\n"
+local coalesced_new = "head\nn1\nn2\nn3\nn4\nn5\nreturn x(\nok=False,\nn6\nn7\nn8\nn9\ntail\n"
+r = start("l7", coalesced_old, coalesced_new)
+ok(#r.hunks == 1, "coalesced changes stay a single review hunk")
+local want_lines = {
+  "head",
+  "o1", "o2", "o3", "o4",
+  "n1", "n2", "n3", "n4", "n5",
+  "return x(", "ok=False,",
+  "o5", "o6", "o7", "o8",
+  "n6", "n7", "n8", "n9",
+  "tail",
+}
+ok(vim.deep_equal(api.nvim_buf_get_lines(r.buf, 0, -1, false), want_lines),
+  "identical paired lines inside coalesced hunk collapse to a single row")
+local ryno_ns = api.nvim_create_namespace("ryno")
+local function row_marks(buf, row1)
+  return api.nvim_buf_get_extmarks(buf, ryno_ns, { row1 - 1, 0 }, { row1 - 1, -1 }, { details = true })
+end
+ok(#row_marks(r.buf, 11) == 0 and #row_marks(r.buf, 12) == 0,
+  "collapsed context rows inside coalesced hunk have no diff highlights or signs")
+ok(#row_marks(r.buf, 2) > 0 and #row_marks(r.buf, 6) > 0,
+  "changed rows inside coalesced hunk stay highlighted")
+-- cursor on a collapsed context row still targets the coalesced hunk and survives split toggle
+api.nvim_win_set_cursor(r.win, { 11, 0 })
+api.nvim_feedkeys(api.nvim_replace_termcodes("<leader>il", true, false, true), "x", false)
+ok(r.layout == "split" and api.nvim_win_get_cursor(r.win)[1] == 7, "split toggle from context row keeps line")
+api.nvim_set_current_win(r.left.win)
+api.nvim_win_set_cursor(r.left.win, { 6, 0 })
+api.nvim_feedkeys(api.nvim_replace_termcodes("<leader>il", true, false, true), "x", false)
+ok(r.layout == "unified" and api.nvim_win_get_cursor(r.win)[1] == 11, "unified toggle from original gap line lands on context row")
+review.accept_hunk()
+ok(sent and sent.action == "accept" and sent.accepted == 1 and sent.total == 1,
+  "accepting from a collapsed context row accepts the whole coalesced hunk")
+
 print(fails == 0 and "ALL OK" or (fails .. " FAILED"))
 os.exit(fails == 0 and 0 or 1)

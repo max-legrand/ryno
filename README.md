@@ -209,6 +209,85 @@ user shell commands, already-running commands, other extensions, or agents outsi
 Use trusted local read/search/list tools; overriding them with mutating implementations defeats
 that assumption. This is a learning workflow, not an isolation boundary for hostile code.
 
+## Pair mode (the agent edits your buffers)
+
+`/ryno-mode pair` (or `RYNO_MODE=pair`, or `"mode": "pair"` in the Pi `ryno` settings) skips the approval
+diff. Instead, the agent works in your editor, like a pair programmer at your keyboard:
+
+- **Edits land in your Neovim buffers.** Each `edit`/`write` is applied as one undoable change (`u` undoes
+  it) with the changed lines highlighted until the agent's next turn. Only the changed lines are
+  replaced, so marks, folds and your cursor elsewhere stay put. The file is then saved (without
+  format-on-save hooks, so it matches what the agent proposed). With `pair = { save = false }` edits
+  stay unsaved for you to `:w`.
+- **Your unsaved work is safe.** If a buffer has unsaved changes of yours, Neovim asks first:
+  *Apply, keep unsaved* (later agent edits to that buffer stay unsaved too, without asking again),
+  *Apply and save* (writes your changes too), or *Decline*. If the buffer changed since the agent
+  read it, the edit is refused and the agent re-reads.
+- **The agent reads what you see.** `read` returns your unsaved buffer when it differs from disk.
+- **`ryno_editor_state`** (a read-only Pi tool, available in every mode) tells the agent your current
+  file, cursor, visual selection with its text, and which buffers are unsaved, so "fix this" works.
+- **`:RynoUndoTurn`** undoes all the agent's edits from its last turn (repeat for earlier turns) and
+  deletes files it created then. It also undoes anything you typed in those buffers during that turn,
+  and the agent is not told: mention it. `:RynoPairClear` removes the highlights.
+- **`:'<,'>RynoAsk [prompt]`** sends the selected lines (or the current line) and a prompt to the
+  agent as a user message (works in every mode; queued as a follow-up while the agent is busy). Map it,
+  e.g. `vim.keymap.set("x", "<leader>ik", ":RynoAsk<cr>")`.
+
+The agent's `edit`/`write` tool calls show as *blocked* in Pi, with an `[ryno pair] APPLIED` message:
+that is success (Neovim made the change, not the tool). With no editor connected, the tools run
+normally. `ryno_findings` also works in pair mode, for explanations that shouldn't change code.
+Bash follows `/ryno-bash` as in edit mode; remember that commands see the disk, so unsaved agent edits
+are invisible to tests until saved.
+
+## Chat sidebar (`:RynoChat`)
+
+An avante-style side panel: a live mirror of the Pi conversation (your prompts, the agent's replies
+as they stream, and one line per tool call) above a prompt box. It works in every mode, and pairs
+well with pair mode: you watch and steer the agent without leaving Neovim. Pi only (prime-agent and the
+Claude Code / Codex hooks can't stream their conversation).
+
+- `:RynoChat` toggles it (`:RynoChat!` picks the agent when several are connected). Opening it loads the
+  current session branch, then streams updates. Streaming stops while it's closed.
+- **No agent running here?** `:RynoChat` first tries to connect, then offers to start `pi` in Neovim's cwd
+  and opens the chat once it's up. Configure it with `chat.spawn` (`enabled`, `confirm`, `cmd`, `env`,
+  e.g. `env = { RYNO_MODE = "pair" }`). When ryno isn't installed in pi's extensions,
+  `-e <ryno>/extension/ryno.ts` is added.
+  - **In Rex** (Neovim's `$REX_BLOCK` is set), pi starts in a Rex pane split beside Neovim's pane
+    (`rex split -b $REX_BLOCK --split right --ratio 40 --focus=false -- pi`), so its full UI is right there
+    and it outlives Neovim. `chat.spawn.rex` sets `placement = "split" | "tab"`, `split`, `ratio`, `focus`,
+    `label` and `cmd` (e.g. `{ "rex", "-S", "host" }`). `:RynoChatTerm` (or `T`) focuses that pane.
+  - **Elsewhere**, pi runs in a hidden Neovim terminal and exits with Neovim. `:RynoChatTerm` (or `T` in
+    the transcript) shows/hides it for pi's full UI (slash commands, `/model`, login or trust prompts).
+  - Either way, if startup takes more than 5s the agent's terminal/pane is shown so you can answer a prompt.
+    Force a backend with `chat.spawn.via = "rex" | "terminal"` (default `"auto"`).
+- In the prompt box, `<C-s>` (normal or insert) or `<CR>` (normal) sends. While the agent is working the
+  prompt is queued as a follow-up, like `:RynoAsk`. `<C-c>` stops the current run (`:RynoChatStop`),
+  `q` closes the panel. In the transcript, `i` jumps to the prompt box.
+- Tool lines: `◌` running, `✓` done, `✗` failed (with the first lines of the error), `✎` applied in
+  your buffer (pair mode). The transcript follows the end unless you scroll up in it.
+- It mirrors Pi; it doesn't replace it. Slash commands, model switching and other extensions' dialogs
+  still happen in Pi's own window.
+
+```lua
+require("ryno").setup({
+  chat = {
+    position = "right", -- or "left"
+    width = 0.38, -- fraction of the screen, or columns
+    input_height = 5,
+    thinking = false, -- true: show the model's thinking text (dimmed)
+    keys = { send = "<C-s>", send_normal = "<CR>", abort = "<C-c>", close = "q", focus_input = "i", terminal = "T" },
+    spawn = {
+      enabled = true, confirm = true, cmd = { "pi" }, env = nil, load_extension = true, timeout_ms = 30000,
+      via = "auto", -- "rex" | "terminal"
+      rex = { placement = "split", split = "right", ratio = 40, focus = false, label = "agent", cmd = "rex" },
+    },
+  },
+})
+```
+
+Highlights (`hl` overrides them): `RynoChatUser`, `RynoChatAgent`, `RynoChatThinking`, `RynoChatTool`,
+`RynoChatToolRunning`, `RynoChatToolError`, `RynoChatToolApplied`, `RynoChatInfo`.
+
 ## Using it (nvim)
 
 When the agent wants to edit a file, nvim opens a review buffer (the winbar lists the keys). In the
@@ -230,9 +309,9 @@ the review keys work in both panes. Set the starting layout with `layout = "unif
 | `<leader>il` | switch between the unified and the split layout (the cursor stays on the same line) |
 
 **Diff layout.** Hunks separated only by a few unchanged lines (at most `merge_gap`, and at most half
-the size of each neighbouring hunk) are merged, so a rewritten block reads as the whole old block
-followed by the whole new block, instead of fragments interleaved with generic lines that happened to
-match (`return foo(`, `),`). Set `merge_gap=0` to keep every hunk separate. Word-level emphasis ignores
+the size of each neighbouring hunk) are merged into one hunk for accept/reject; in the unified view,
+identical paired lines inside a hunk collapse into a single unhighlighted context row instead of
+appearing twice as `-` and `+`. Set `merge_gap=0` to keep every hunk separate. Word-level emphasis ignores
 indentation. With `fold_reindent=true` (default), lines that only changed indentation (e.g. code wrapped
 in a new `with`/`if`) are not shown as removed + added: the old copy is hidden, the new line keeps its
 normal background with a `→`/`←` sign, and only the added indentation is tinted (`RynoIndent`). So
@@ -394,9 +473,25 @@ agent → editor   {"type":"hello","protocol":1,"pid","cwd","agent","sessionId"}
                  {"type":"review","id","tool","path","relpath","isNew","original":str|null,"proposed":str}
                  {"type":"resolved","id"}                   // answered elsewhere / aborted / timed out
                  {"type":"applied","id","path","ok"}         // file changed on disk: reload it
+                 {"type":"findings","findings":[{"path","line","title","body"}]}   // replaces this agent's comments
+                 // pair mode / editor queries, each answered with a "reply" carrying the same id:
+                 {"type":"apply","id","tool","path","relpath","original":str|null,"proposed":str,"turn"}
+                 {"type":"buffer","id","path"}
+                 {"type":"pair_state","id"}
+                 // chat sidebar, only to editors that sent chat_subscribe (hello has "chat":true when supported):
+                 {"type":"chat","op":"reset","items":[ChatItem]}    // the session branch
+                 {"type":"chat","op":"upsert","item":ChatItem}      // add, or merge fields into the item with that id
+                 {"type":"chat","op":"status","busy","model"?,"mode"}
+                 // ChatItem: {"id","kind":"user"|"assistant"|"tool"|"info","text"?,"thinking"?,"model"?,
+                 //            "name"?,"args"?,"status"?:"running"|"ok"|"error"|"applied","result"?}
 editor → agent   {"type":"decision","id","action":"accept"|"reject"|"partial",
                   "content"?,"reason"?,"accepted"?,"total"?,"rejected"?:[{"line","old","new","comment"?,
                   "notes"?:[{"side":"old"|"new","line","endLine","code","comment"}]}]}
+                 {"type":"editor","cwd","files","modified","active"?,"linked","focused"?}   // routing state
+                 {"type":"reply","id",...}   // apply: "ok","saved" | "ok":false,"reason","declined"?
+                                            // buffer: "text"?,"modified"; pair_state: "file","cursor","selection",...
+                 {"type":"ask","prompt","path"?,"start_line"?,"end_line"?,"filetype"?,"text"?,"modified"?}
+                 {"type":"chat_subscribe"} | {"type":"chat_unsubscribe"} | {"type":"chat_abort"}
 ```
 
 `original`/`proposed` are LF-normalised; for `partial` send the full resulting `content` (CRLF/BOM are

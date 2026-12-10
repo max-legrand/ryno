@@ -225,17 +225,13 @@ function M.inline(a, b)
   return ranges(a, sa, ra), ranges(b, sb, rb), similarity
 end
 
---- Pair up the removed and added lines of a hunk that are edits of each other, in order, and diff them.
---- Returns the changed byte ranges on each side and a map from paired old indices to new indices.
----@return table<integer, integer[][]>, table<integer, integer[][]>, table<integer, integer>
-function M.inline_hunk(old, new)
-  local old_spans, new_spans, matches = {}, {}, {}
-  if #old == 0 or #new == 0 or #old * #new > 40000 then return old_spans, new_spans, matches end
-  local from = 1
-  for i = 1, #old do
+local function pair_segment(old, new, o1, o2, n1, n2, old_spans, new_spans, matches)
+  if o1 > o2 or n1 > n2 or (o2 - o1 + 1) * (n2 - n1 + 1) > 40000 then return end
+  local from = n1
+  for i = o1, o2 do
     local best, best_a, best_b, score
     -- Pick the strongest nearby match, not the first plausible one (e.g. another function header).
-    for j = from, math.min(#new, from + 8) do
+    for j = from, math.min(n2, from + 8) do
       if (old[i]:gsub("^%s+", "")) == (new[j]:gsub("^%s+", "")) then
         -- Unchanged or only re-indented: nothing to emphasise.
         best, best_a, best_b = j, {}, {}
@@ -249,8 +245,35 @@ function M.inline_hunk(old, new)
     if best then
       matches[i], old_spans[i], new_spans[best], from = best, best_a, best_b, best + 1
     end
-    if from > #new then break end
+    if from > n2 then break end
   end
+end
+
+--- Pair up the removed and added lines of a hunk that are edits of each other, in order, and diff them.
+--- Returns the changed byte ranges on each side and a map from paired old indices to new indices.
+--- Anchors exact unchanged lines (e.g. gap lines inside a coalesced hunk) before fuzzy pairing.
+---@return table<integer, integer[][]>, table<integer, integer[][]>, table<integer, integer>
+function M.inline_hunk(old, new)
+  local old_spans, new_spans, matches = {}, {}, {}
+  if #old == 0 or #new == 0 then return old_spans, new_spans, matches end
+  local idx = vim.diff(as_text(old), as_text(new), {
+    result_type = "indices", algorithm = "histogram", indent_heuristic = true, ctxlen = 0, interhunkctxlen = 0,
+  })
+  local oi, ni = 1, 1
+  local function take_unchanged(until_o)
+    while oi < until_o do
+      matches[oi], old_spans[oi], new_spans[ni] = ni, {}, {}
+      oi, ni = oi + 1, ni + 1
+    end
+  end
+  for _, h in ipairs(idx) do
+    local o1 = h[2] > 0 and h[1] or h[1] + 1
+    local n1 = h[4] > 0 and h[3] or h[3] + 1
+    take_unchanged(o1)
+    pair_segment(old, new, o1, o1 + h[2] - 1, n1, n1 + h[4] - 1, old_spans, new_spans, matches)
+    oi, ni = o1 + h[2], n1 + h[4]
+  end
+  take_unchanged(#old + 1)
   return old_spans, new_spans, matches
 end
 

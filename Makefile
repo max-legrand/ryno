@@ -7,8 +7,12 @@ test:
 	nvim -l test/json_test.lua
 	nvim -l test/findings_test.lua
 	nvim -l test/comment_test.lua 2>&1 | grep -E "FAIL|ALL OK|FAILED"
+	nvim -l test/pair_test.lua
+	nvim -l test/chat_test.lua
 	bun test/core_test.ts
 	bun test/review_mode.ts
+	bun test/pair_mode.ts 2>&1 | grep -E "FAIL|ALL OK|FAILED"
+	bun test/chat_mirror.ts
 	bun test/subagents.ts
 	bun test/findings_e2e.ts
 	bun test/hooks_unit.ts

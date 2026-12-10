@@ -359,8 +359,9 @@ local WINBAR_EXPR = "%{%v:lua.RynoReviewWinbar()%}"
 -- ───────────────────────── views: which buffer row shows what ─────────────────────────
 --
 -- A view is a window + buffer + row map. `rows[row]` (1-based) is one of:
---   { i = k }                     unchanged line k of the original
---   { h = hunk, side = s, i = k } line k of h.old ("old") or h.new ("new")
+--   { i = k }                                               unchanged line k of the original
+--   { h = hunk, side = s, i = k }                           line k of h.old ("old") or h.new ("new")
+--   { h = hunk, side = "new", i = k, old_i = m, context = true } identical paired line inside a hunk
 -- `first[h]` / `count[h]` are the rows a hunk occupies; a hunk with no rows in a view (e.g. a pure
 -- insertion in the original pane) gets the row it sits at, with count 0.
 -- The main view (r.main) is the unified buffer, or the proposed pane in the split layout; the split
@@ -390,6 +391,7 @@ local function add_row(v, line, e)
   if e.h then
     v.index[e.h] = v.index[e.h] or { old = {}, new = {} }
     v.index[e.h][e.side][e.i] = #v.lines
+    if e.old_i then v.index[e.h].old[e.old_i] = #v.lines end
   end
 end
 
@@ -438,13 +440,24 @@ local function unified_view(r, v)
         end
       end
       -- Show insertions before the line they precede, then the old/new replacement together.
+      -- Collapse identical paired lines (e.g. unchanged lines inside a coalesced hunk) into a
+      -- single unhighlighted context row while keeping them inside the hunk for accept/reject.
       for k = 1, #h.old do
         local paired = h.matches[k]
         if paired then
           old_until(k)
           new_until(paired)
-          old_until(k + 1)
-          new_until(paired + 1)
+          if h.old[k] == h.new[paired]
+            and not (h.old_moved and h.old_moved[k])
+            and not (h.new_moved and h.new_moved[paired])
+          then
+            if i <= #olds and olds[i] == k then i = i + 1 end
+            j = paired + 1
+            add_row(v, h.new[paired], { h = h, side = "new", i = paired, old_i = k, context = true })
+          else
+            old_until(k + 1)
+            new_until(paired + 1)
+          end
         end
       end
       old_until(#h.old + 1)
@@ -652,6 +665,8 @@ local function decorate_unified(v, row, e)
     else
       sign(buf, row0, "✗", "RynoRejectedSign")
     end
+  elseif e.context then
+    return
   elseif e.side == "old" then
     line_hl(buf, row0, "RynoDelete")
     sign(buf, row0, "-", "RynoDeleteSign")
@@ -1080,8 +1095,11 @@ local function comment_target(r, rows)
   local i, j
   for row = lo, hi do
     local e = v.rows[row]
-    if e and e.h == anchor.h and e.side == anchor.side then
-      i, j = math.min(i or e.i, e.i), math.max(j or e.i, e.i)
+    if e and e.h == anchor.h then
+      local line_i = (e.side == anchor.side and e.i) or (anchor.side == "old" and e.old_i)
+      if line_i then
+        i, j = math.min(i or line_i, line_i), math.max(j or line_i, line_i)
+      end
     end
   end
   return anchor.h, { side = anchor.side, i = i, j = j }

@@ -94,5 +94,14 @@ local updated = "weights = np.random.dirichlet(lengths)"
 assert(d.inline(previous, inserted), "fixture: inserted line is a plausible match")
 local _, _, paired = d.inline_hunk({ previous }, { inserted, updated })
 eq(paired, { 2 }, "inline_hunk: strongest match wins over earlier plausible insertion")
+
+-- exact unchanged lines inside a large coalesced hunk are anchored beyond the 8-line fuzzy window
+local big_old = { "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9", "o10", "return x(", "ok=False,", "o11", "o12", "o13", "o14" }
+local big_new = { "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9", "n10", "return x(", "ok=False,", "n11", "n12", "n13", "n14" }
+local big_hs = d.hunks(big_old, big_new)
+eq(#big_hs, 1, "big coalesced hunk stays one hunk")
+local _, _, big_m = d.inline_hunk(big_hs[1].old, big_hs[1].new)
+eq(big_m[11], 11, "inline_hunk: anchors first unchanged gap line past lookahead")
+eq(big_m[12], 12, "inline_hunk: anchors second unchanged gap line past lookahead")
 print(fails == 0 and "diff tests OK" or (fails .. " FAILED"))
 os.exit(fails == 0 and 0 or 1)
