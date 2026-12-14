@@ -2,15 +2,15 @@
 
 Review structured agent edits **inside your editor before they are applied**, like avante's legacy
 mode. For arbitrary shell writes, choose a policy: block them where possible, review them after the
-command, or let them pass. Works with **pi**, **prime-agent** (the Rust build), **Claude Code** and
-**Codex**, from **neovim** and **vis**.
+command, or let them pass. Works with **pi**, **prime-agent** (the Rust build), **Claude Code**,
+**Codex**, and **Google Antigravity**, from **neovim** and **vis**.
 
 ```
  pi / prime-agent ──(tool call gate)──▶ ryno extension ──unix socket──▶ nvim / vis
         ▲                                                                  │
         └────────────── accept · reject · partial (per hunk) ◀─────────────┘
 
- Claude Code / Codex ──(PreToolUse / PostToolUse hooks)──▶ ryno-hook ──▶ ryno daemon (one per agent) ──▶ nvim / vis
+ Claude Code / Codex / Antigravity ──(hooks)──▶ ryno-hook ──▶ ryno daemon (one per agent) ──▶ nvim / vis
 ```
 
 * For structured **edit/write** calls, the agent extension computes the proposed change and sends
@@ -67,6 +67,25 @@ The hooks start a small daemon per agent process (`extension/hooks/ryno-daemon.t
 editor socket and runs the same core as the pi extension; it exits with the agent. Without the
 wrapper, Codex's first hook starts it. The hook processes are short-lived and talk to it over
 `/tmp/ryno-<uid>/hook-<agent pid>.sock`.
+
+**Google Antigravity IDE / `agy` CLI** ([lifecycle hooks](https://antigravity.google/docs/hooks/), needs
+Node ≥ 23.6):
+
+```sh
+node extension/hooks/ryno-hook.ts --config antigravity
+```
+
+Copy the generated JSON into `~/.gemini/config/hooks.json` (personal) or `.agents/hooks.json` in the
+workspace. If the file already contains hooks, merge the generated `ryno` entry rather than replacing
+the file. Start a new Antigravity session and check `/hooks` in `agy`, or **Customizations → Hooks**
+in the IDE. The generated command uses absolute paths to both Node and the checkout.
+
+Ryno reviews Antigravity's `write_file` and `edit_file` tools. It refuses append-mode writes and edit
+batches whose exact result it cannot determine; use ordinary writes or separate exact edits instead.
+In normal edit mode, this adapter does not review terminal commands or writes by other tools. Open
+the same workspace in Neovim or vis and try rejecting a write to a scratch file before relying on
+it. As with other hosts, set `RYNO_NO_EDITOR=block` if structured edits should be refused without
+an editor. Antigravity can proceed if a hook crashes or times out; this is not a sandbox.
 
 ### 2. Editor side
 

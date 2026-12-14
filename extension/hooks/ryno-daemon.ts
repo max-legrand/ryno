@@ -1,17 +1,18 @@
 /**
- * ryno host for hook-based agents (Claude Code, Codex).
+ * ryno host for hook-based agents (Claude Code, Codex, Antigravity).
  *
  * Their hooks are short-lived processes, but editors need a socket that lives as long as the agent.
  * This daemon is that process: one per agent process, started by the SessionStart hook (or by
  * bin/ryno-codex before codex even opens), running the same core as the pi extension (../ryno.ts).
  * The hooks (ryno-hook.ts) hand it each event over a control socket and print its answer.
  *
- *   node ryno-daemon.ts --agent claude|codex --pid <agent pid> --cwd <dir>
+ *   node ryno-daemon.ts --agent claude|codex|antigravity --pid <agent pid> --cwd <dir>
  *
  * Exits when the agent process does.
  */
 import ryno, { BLOCK_PROMPT, REVIEW_PROMPT, encode, readDisk, runtimeDir, type BashMode } from "../ryno.ts";
 import { applyClaudeEdit, applyClaudeEdits, patchChanges, shellPatch, type FileChange } from "./edits.ts";
+import { ANTIGRAVITY_TIMEOUT, antigravityChanges } from "./antigravity.ts";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -21,7 +22,8 @@ const arg = (name: string) => {
 	const i = process.argv.indexOf("--" + name);
 	return i > 0 ? process.argv[i + 1] : undefined;
 };
-const agent = arg("agent") === "codex" ? "codex" : "claude";
+const host = arg("agent");
+const agent = host === "codex" || host === "antigravity" ? host : "claude";
 const agentPid = Number(arg("pid"));
 if (!(agentPid > 1)) {
 	console.error("ryno-daemon: --pid <agent pid> is required");
@@ -31,10 +33,14 @@ if (!(agentPid > 1)) {
 // The agents run shell commands in their own sandbox (or none) and hooks can't safely rewrite them,
 // so `block` mode reverts changes after the command instead of wrapping it in sandbox-exec.
 process.env.RYNO_SANDBOX = "off";
-process.env.RYNO_AGENT ??= agent === "codex" ? "codex" : "claude-code";
+process.env.RYNO_AGENT ??= agent === "claude" ? "claude-code" : agent;
 // A hook that outlives its timeout is killed and the agent goes ahead without it: answer first.
-const HOOK_TIMEOUT_S = Number(process.env.RYNO_HOOK_TIMEOUT) || 600;
-process.env.RYNO_TIMEOUT_MS ??= String(Math.max(5, HOOK_TIMEOUT_S - 10) * 1000);
+const HOOK_TIMEOUT_S = agent === "antigravity" ? ANTIGRAVITY_TIMEOUT : Number(process.env.RYNO_HOOK_TIMEOUT) || 600;
+const hookBudget = Math.max(5, HOOK_TIMEOUT_S - 10) * 1000;
+if (agent === "antigravity") {
+	const override = Number(process.env.RYNO_TIMEOUT_MS);
+	process.env.RYNO_TIMEOUT_MS = String(override > 0 ? Math.min(override, hookBudget) : hookBudget);
+} else process.env.RYNO_TIMEOUT_MS ??= String(hookBudget);
 const BUDGET_MS = Number(process.env.RYNO_TIMEOUT_MS);
 
 const dir = runtimeDir();
@@ -165,9 +171,22 @@ async function preToolUse(inp: any, cwd: string, signal: AbortSignal): Promise<O
 	const tool = String(inp.tool_name ?? "");
 
 	if (api().mode() === "review") {
-		const readTools: Record<string, string> = { Read: "read", Grep: "grep", Glob: "find", LS: "ls" };
+		const readTools: Record<string, string> = { Read: "read", Grep: "grep", Glob: "find", LS: "ls", read_file: "read", view_file: "read", grep_search: "grep", find_by_name: "find", list_dir: "ls" };
 		const result = await handlers.tool_call({ toolName: readTools[tool] ?? tool, toolCallId: id, input: ti, readOnlyShell: false }, ctx(cwd, signal));
 		return result?.block ? deny(result.reason) : undefined;
+	}
+
+	if (agent === "antigravity") {
+		try {
+			const changes = antigravityChanges(tool, ti, (abs) => {
+				try { return fs.readFileSync(abs, "utf8"); }
+				catch (err: any) { if (err?.code === "ENOENT") return null; throw err; }
+			});
+			if (changes) return await gate(changes, tool, id, cwd, signal);
+		} catch (err: any) {
+			return deny(`ryno: could not preview ${tool}: ${err?.message ?? err}`);
+		}
+		return;
 	}
 
 	if (tool === "Bash" || tool === "shell" || tool === "exec_command" || tool === "local_shell") {
@@ -229,7 +248,7 @@ async function handle(req: any, signal: AbortSignal): Promise<Out> {
 	dbg("hook", inp.hook_event_name, inp.tool_name ?? "");
 	switch (inp.hook_event_name) {
 		case "SessionStart": {
-			const prompt = api().mode() === "review" ? REVIEW_PROMPT : api().bashMode() === "block" ? BLOCK_PROMPT : null;
+			const prompt = api().mode() === "review" ? REVIEW_PROMPT : agent !== "antigravity" && api().bashMode() === "block" ? BLOCK_PROMPT : null;
 			return prompt ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: prompt } } : undefined;
 		}
 		case "PreToolUse":

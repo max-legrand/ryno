@@ -1,4 +1,4 @@
-// bun test/hooks_e2e.ts — Claude Code / Codex hooks: real hook processes + daemon + headless nvim.
+// bun test/hooks_e2e.ts — Claude Code / Codex / Antigravity hooks: real hook processes + daemon + headless nvim.
 import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -77,7 +77,7 @@ o = await pre("MultiEdit", { file_path: path.join(work, "c.txt"), edits: [{ old_
 ok(decision(o) === "deny" && /rejected/.test(reason(o)), "deny: " + reason(o).slice(0, 60));
 ok(r("c.txt") === A, "c.txt untouched");
 const lastReview = logs().filter((l) => l.ev === "review").pop();
-ok(lastReview?.buftext?.startsWith("1|2|three"), "reviewed the sequential result: " + lastReview?.buftext?.slice(0, 20));
+ok(lastReview?.buftext?.includes("1|2|three"), "reviewed the sequential result: " + lastReview?.buftext?.slice(0, 30));
 
 console.log("Edit that the tool itself would reject passes through unreviewed");
 const nrev = logs().filter((l) => l.ev === "review").length;
@@ -131,6 +131,51 @@ ok(!descriptors().some((d) => d.agent === "codex") && !fs.readdirSync(rt).some((
 console.log("--config prints installable hooks");
 const cfg = JSON.parse(spawnSync("node", [hookJs, "--config", "codex"], { encoding: "utf8" }).stdout);
 ok(cfg.hooks.PreToolUse[0].matcher === "*" && cfg.hooks.PostToolUse[0].matcher === "apply_patch|Bash" && cfg.hooks.PreToolUse[0].hooks[0].command.endsWith("ryno-hook.ts codex"), "codex config gates all calls before execution, only mutations afterwards");
+
+// Play Antigravity in a separate, long-lived process so its hooks get a distinct daemon.
+function simulateAntigravity(events: Array<[string, object, { file: string; content: string }?]>) {
+  const driver = `
+    const { execFileSync } = require('node:child_process');
+    const fs = require('node:fs');
+    const [hook, work, events] = process.argv.slice(1);
+    for (const [event, payload, write] of JSON.parse(events)) {
+      const output = JSON.parse(execFileSync(process.execPath, [hook, 'antigravity', event], {
+        input: JSON.stringify({ hookEventName: event, cwd: work, conversationId: 'agy-test', ...payload }),
+        encoding: 'utf8',
+      }));
+      if (output.decision === 'allow' && write) fs.writeFileSync(write.file, write.content);
+      console.log(JSON.stringify(output));
+      if (event === 'SessionStart') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    }
+  `;
+  const result = spawnSync("node", ["-e", driver, hookJs, work, JSON.stringify(events)], { env, encoding: "utf8", timeout: 20000 });
+  ok(result.status === 0, "Antigravity hook driver: " + result.stderr);
+  return result.stdout.trim().split("\n").filter(Boolean).map((s) => JSON.parse(s));
+}
+
+console.log("Antigravity: register hook commands and deny edits we cannot preview");
+const agyCfg = JSON.parse(spawnSync("node", [hookJs, "--config", "antigravity"], { encoding: "utf8" }).stdout);
+ok(agyCfg.ryno.SessionStart[0].command.endsWith("antigravity SessionStart") && agyCfg.ryno.PreToolUse[0].matcher === "*" && agyCfg.ryno.PreToolUse[0].hooks[0].command.endsWith("antigravity PreToolUse"), "Antigravity hook schema");
+const agyEdit = { toolCall: { name: "edit_file", id: "agy-edit", args: { Path: path.join(work, "c.txt"), Edits: [{ Target: "one", Replacement: "1" }, { Target: "two", Replacement: "2" }] } } };
+const agyPath = path.join(work, "a.txt");
+const agyWrite = { toolCall: { name: "write_file", id: "agy-write", args: { Path: agyPath, Content: "accepted by Ryno\n", Overwrite: true } } };
+plan(["reject_all", "accept_all"]);
+const [agyStart, agyMalformed, agyRead, agyRejected, agyAccepted, agyPost] = simulateAntigravity([
+  ["SessionStart", {}],
+  ["PreToolUse", { toolCall: { name: "edit_file", id: "agy-bad", args: {} } }],
+  ["PreToolUse", { toolCall: { name: "read_file", id: "agy-read", args: {} } }],
+  ["PreToolUse", agyEdit, { file: agyEdit.toolCall.args.Path, content: "should not be written" }],
+  ["PreToolUse", agyWrite, { file: agyPath, content: agyWrite.toolCall.args.Content }],
+  ["PostToolUse", agyWrite],
+]);
+ok(Object.keys(agyStart ?? {}).length === 0, "Antigravity session start returns an empty object");
+ok(agyMalformed?.decision === "deny" && /could not preview/.test(agyMalformed.reason), "unreviewable edit denied with Antigravity's decision schema");
+ok(agyRead?.decision === "allow", "non-file tool allowed in normal edit mode");
+ok(agyRejected?.decision === "deny" && /user rejected/.test(agyRejected.reason) && r("c.txt") === A, "Antigravity rejected edit leaves the file unchanged");
+ok(logs().find(l => l.ev === "review" && l.id === "agy-edit")?.buftext.includes("1|2|three"), "Antigravity batched edit preview");
+ok(agyAccepted?.decision === "allow" && r("a.txt") === agyWrite.toolCall.args.Content, "Antigravity accepted write can run");
+await Bun.sleep(300);
+ok(agyPost && Object.keys(agyPost).length === 0 && logs().some(l => l.ev === "applied" && l.id === "agy-write" && l.text === "accepted by Ryno"), "Antigravity post hook confirms write to editor");
 
 nvim.kill();
 console.log(failed ? "\n" + failed + " FAILED" : "\nALL OK");

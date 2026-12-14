@@ -1,5 +1,6 @@
-// bun test/hooks_unit.ts — Claude Code Edit/MultiEdit and Codex apply_patch semantics
+// bun test/hooks_unit.ts — structured edit semantics for hook-based agents
 import { applyClaudeEdit, applyClaudeEdits, applyChunks, parsePatch, patchChanges, shellPatch } from "../extension/hooks/edits.ts";
+import { antigravityChanges } from "../extension/hooks/antigravity.ts";
 let f = 0;
 const eq = (a: any, b: any, m: string) => { if (JSON.stringify(a) !== JSON.stringify(b)) { f++; console.log("FAIL", m, JSON.stringify(a), "!=", JSON.stringify(b)); } };
 const E = (o: string, n: string, all = false) => ({ old_string: o, new_string: n, replace_all: all });
@@ -52,6 +53,17 @@ eq(patchChanges(P("*** Update File: missing.txt\n@@\n-a\n+b"), "/p", read), null
 eq(shellPatch("apply_patch <<'EOF'\n" + P("*** Delete File: x") + "\nEOF", "/p"), { patch: P("*** Delete File: x"), cwd: "/p" }, "shellPatch: heredoc");
 eq(shellPatch("cd sub && apply_patch <<EOF\n" + P("*** Delete File: x") + "\nEOF\n", "/p")?.cwd, "/p/sub", "shellPatch: cd prefix");
 eq(shellPatch("echo apply_patch", "/p"), null, "shellPatch: other commands");
+
+const agyEdit = (text: string, args: object) => antigravityChanges("edit_file", { Path: "/p/f", ...args }, () => text)?.[0]?.proposed;
+const agyError = (text: string, args: object) => {
+  try { agyEdit(text, args); } catch (err: any) { return err.message; }
+};
+eq(agyEdit("a\nb\n", { Target: "b", Replacement: "" }), "a\n\n", "Antigravity edit: exact deletion preserves unmatched newline");
+eq(agyEdit("x x", { Target: "x", Replacement: "$&", AllowMultiple: true }), "$& $&", "Antigravity edit: explicit replace-all is literal");
+eq(agyError("x x", { Target: "x", Replacement: "y" })?.includes("ambiguous"), true, "Antigravity edit: reject unknown duplicate behavior");
+eq(agyEdit("a b", { Edits: [{ Target: "a", Replacement: "c" }, { Target: "b", Replacement: "d" }] }), "c d", "Antigravity edit: same output for sequential and parallel batches");
+eq(Boolean(agyError("a", { Edits: [{ Target: "a", Replacement: "b" }, { Target: "b", Replacement: "c" }] })), true, "Antigravity edit: reject a batch ambiguous across schema variants");
+eq(agyEdit("a", { Edits: [{ Target: "a", Replacement: "b", AllowMultiple: false }, { Target: "b", Replacement: "c" }] }), "c", "Antigravity edit: explicit sequential semantics");
 
 console.log(f ? f + " FAILED" : "hooks unit tests OK");
 process.exit(f ? 1 : 0);

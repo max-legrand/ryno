@@ -1,14 +1,16 @@
 /**
- * ryno hook for Claude Code and Codex (node >= 23.6 or bun).
+ * ryno hook for Claude Code, Codex and Antigravity (node >= 23.6 or bun).
  *
- *   node ryno-hook.ts claude|codex            the hook command: reads the hook event JSON on stdin
- *   node ryno-hook.ts --start claude|codex    start the review socket now, for $RYNO_AGENT_PID (bin/ryno-codex)
- *   node ryno-hook.ts --config claude|codex   print the hooks configuration to add to the agent's settings
+ *   node ryno-hook.ts claude|codex             read a hook event from stdin
+ *   node ryno-hook.ts antigravity <event>      read an Antigravity hook event from stdin
+ *   node ryno-hook.ts --start claude|codex     start the review socket now (bin/ryno-codex)
+ *   node ryno-hook.ts --config <agent>         print the hooks configuration
  *
  * Kept free of heavy imports: it runs on every tool call. The work happens in ryno-daemon.ts, one per
  * agent process, which this starts on demand and talks to over a unix socket.
  */
 import { loadRynoMode } from "../ryno.ts";
+import { ANTIGRAVITY_TIMEOUT, antigravityConfig, antigravityInput, antigravityOutput, type AntigravityEvent } from "./antigravity.ts";
 import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -111,13 +113,26 @@ async function readStdin(): Promise<string> {
 async function main() {
 	const [mode, maybeAgent] = process.argv.slice(2);
 	if (mode === "--config") {
-		process.stdout.write(JSON.stringify(config(maybeAgent === "codex" ? "codex" : "claude"), null, 2) + "\n");
+		if (maybeAgent !== "claude" && maybeAgent !== "codex" && maybeAgent !== "antigravity") {
+			throw new Error("usage: ryno-hook.ts --config claude|codex|antigravity");
+		}
+		const settings = maybeAgent === "antigravity"
+			? antigravityConfig(`${shq(process.execPath)} ${shq(path.join(here, "ryno-hook.ts"))} antigravity`)
+			: config(maybeAgent);
+		process.stdout.write(JSON.stringify(settings, null, 2) + "\n");
 		return;
 	}
 	if (mode === "--start") {
+		if (maybeAgent !== "claude" && maybeAgent !== "codex") throw new Error("usage: ryno-hook.ts --start claude|codex");
 		const pid = Number(process.env.RYNO_AGENT_PID) || process.ppid;
-		await ensureDaemon(maybeAgent === "claude" ? "claude" : "codex", pid, process.cwd(), false);
+		await ensureDaemon(maybeAgent, pid, process.cwd(), false);
 		return;
+	}
+	if (mode === "antigravity") {
+		if (maybeAgent !== "SessionStart" && maybeAgent !== "PreToolUse" && maybeAgent !== "PostToolUse") {
+			throw new Error("usage: ryno-hook.ts antigravity SessionStart|PreToolUse|PostToolUse");
+		}
+		return runAntigravity(maybeAgent);
 	}
 	const agent = mode === "codex" ? "codex" : "claude";
 	if ((process.env.RYNO_DISABLE ?? "") !== "") return;
@@ -142,6 +157,29 @@ async function main() {
 	if (res.output) process.stdout.write(JSON.stringify(res.output) + "\n");
 }
 
+async function runAntigravity(event: AntigravityEvent) {
+	const deadline = Date.now() + (ANTIGRAVITY_TIMEOUT - 2) * 1000;
+	let output: unknown = {};
+	try {
+		if (process.env.RYNO_DISABLE) return;
+		const input = antigravityInput(event, JSON.parse(await readStdin()));
+		const pid = agentPid();
+		if (event !== "PostToolUse" && !(await ensureDaemon("antigravity", pid, input.cwd, true))) {
+			throw new Error("the review daemon is unavailable");
+		}
+		const timeout = event === "PreToolUse" ? Math.max(1, deadline - Date.now()) : 5000;
+		const res = await connect(ctlPath(pid), { input }, timeout);
+		if (!res || res.error) throw new Error(res?.error ?? "the review daemon did not answer");
+		output = antigravityOutput(event, res.output);
+	} catch (err: any) {
+		const reason = `ryno: ${err?.message ?? err}`;
+		process.stderr.write(reason + "\n");
+		if (event === "PreToolUse") output = { decision: "deny", reason };
+	} finally {
+		process.stdout.write(JSON.stringify(output) + "\n");
+	}
+}
+
 /** Fail closed in review mode even when normal edit approvals are configured to fail open. */
 function noDaemon(ev: string) {
 	const review = loadRynoMode() === "review";
@@ -151,5 +189,10 @@ function noDaemon(ev: string) {
 
 main().then(
 	() => process.exit(0),
-	(err) => { process.stderr.write(`ryno hook: ${err?.message ?? err}\n`); noDaemon("PreToolUse"); process.exit(0); },
+	(err) => {
+		process.stderr.write(`ryno hook: ${err?.message ?? err}\n`);
+		if (["--config", "--start", "antigravity"].includes(process.argv[2])) process.exit(2);
+		noDaemon("PreToolUse");
+		process.exit(0);
+	},
 );
