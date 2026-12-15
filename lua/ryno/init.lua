@@ -496,7 +496,7 @@ function M.chat(opts)
   end
   if #list == 0 then
     return notify(next(conns) and "the connected agent can't stream its chat (pi only)"
-      or ("not connected to an agent (none found for %s; :RynoConnect! picks any, :RynoStatus shows details)"):format(vim.fn.getcwd()), vim.log.levels.WARN)
+      or ("not connected to an agent (none found for %s; :RynoConnect picks any, :RynoStatus shows details)"):format(vim.fn.getcwd()), vim.log.levels.WARN)
   end
   table.sort(list, function(x, y)
     return (x.desc.startedAt or 0) > (y.desc.startedAt or 0)

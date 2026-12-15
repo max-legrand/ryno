@@ -12,11 +12,12 @@ local function cmd(name, fn, desc, opts)
 end
 
 cmd("RynoConnect", function(a)
-  local ok = r().connect(a.bang)
+  local ok = r().connect(not a.bang)
   if not ok then
-    vim.notify("ryno: no agent found for " .. vim.fn.getcwd(), vim.log.levels.WARN)
+    local msg = a.bang and ("ryno: no agent found for " .. vim.fn.getcwd()) or "ryno: no agents found"
+    vim.notify(msg, vim.log.levels.WARN)
   end
-end, "Connect to a pi/prime-agent instance (! = choose)", { bang = true })
+end, "Connect to a pi/prime-agent instance (! = all in cwd)", { bang = true })
 cmd("RynoLink", function(a)
   r().link(tonumber(a.args))
 end, "Link this nvim to a pi/prime-agent session (optional arg: pid)", { nargs = "?" })
@@ -29,11 +30,11 @@ cmd("RynoDisconnect", function(a)
     end
     r().disconnect(pid)
   elseif a.bang then
-    r().disconnect(true)
-  else
     r().disconnect()
+  else
+    r().disconnect(true)
   end
-end, "Disconnect from agent(s) (! = choose, optional arg: pid)", { bang = true, nargs = "?" })
+end, "Disconnect from an agent (! = all, optional arg: pid)", { bang = true, nargs = "?" })
 cmd("RynoStatus", function() r().info() end, "Show connection status")
 cmd("RynoFindings", function() require("ryno.findings").list() end, "List research/review comments")
 cmd("RynoOpenFinding", function() require("ryno.findings").open() end, "Open review comment in a scrollable popup")
