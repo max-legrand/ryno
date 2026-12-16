@@ -103,7 +103,9 @@ local defaults = {
 
 M.config = vim.deepcopy(defaults)
 M._asks = {} ---@type table<string, string>  :RynoAsk id -> location, until the agent acknowledges it
+local ask_ns = vim.api.nvim_create_namespace("ryno_ask")
 local conns = {} ---@type table<integer, RynoConn>  pid -> connection (one per matching agent)
+M._conns = conns
 local links = {} ---@type table<integer, boolean>  pids this nvim was manually linked to (exclusive when non-empty)
 local ignored = {} ---@type table<integer, number|boolean>  pids explicitly disconnected (pid -> startedAt or true)
 local timer
@@ -403,8 +405,137 @@ function M.connected()
   return next(conns) ~= nil
 end
 
+local function highlight_ask(buf, l1, l2)
+  local hl = (M.config.hl or {}).RynoAskSelection
+  vim.api.nvim_set_hl(0, "RynoAskSelection", hl or { link = "Visual" })
+  vim.api.nvim_buf_clear_namespace(buf, ask_ns, 0, -1)
+  local count = vim.api.nvim_buf_line_count(buf)
+  local first = math.max(1, math.min(l1, count))
+  local last = math.max(first, math.min(l2, count))
+  for row = first - 1, last - 1 do
+    vim.api.nvim_buf_set_extmark(buf, ask_ns, row, 0, {
+      line_hl_group = "RynoAskSelection",
+      priority = 200,
+    })
+  end
+end
+
+local function clear_ask_highlight(buf)
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_buf_clear_namespace(buf, ask_ns, 0, -1)
+  end
+end
+
+--- Floating multi-line prompt for :RynoAsk, placed away from the highlighted lines when room permits.
+local function open_ask_prompt(src_win, src_buf, l1, l2, title, on_submit)
+  local api = vim.api
+  local max_w = math.max(20, vim.o.columns - 4)
+  local width = math.min(90, math.max(56, math.floor(vim.o.columns * 0.6)), max_w)
+  local usable_bottom = math.max(6, vim.o.lines - vim.o.cmdheight - 1)
+  local height = math.min(12, math.max(6, math.floor(vim.o.lines * 0.25)), math.max(4, usable_bottom - 3))
+
+  local win_pos = api.nvim_win_get_position(src_win)
+  local win_w = api.nvim_win_get_width(src_win)
+  local col = math.floor(win_pos[2] + (win_w - width - 2) / 2)
+  col = math.max(0, math.min(col, math.max(0, vim.o.columns - width - 2)))
+
+  local top_pos = vim.fn.screenpos(src_win, l1, 1)
+  local bot_pos = vim.fn.screenpos(src_win, l2, 1)
+  local sel_top = top_pos.row > 0 and top_pos.row or nil
+  local sel_bot = bot_pos.row > 0 and bot_pos.row or sel_top
+  if not sel_top and sel_bot then
+    sel_top = win_pos[1] + 1
+  end
+  if sel_top and bot_pos.row == 0 then
+    sel_bot = win_pos[1] + api.nvim_win_get_height(src_win)
+  end
+
+  local row
+  if sel_top and sel_bot then
+    local above = sel_top - 1
+    local below = usable_bottom - sel_bot
+    if below >= height + 2 then
+      row = sel_bot
+    elseif above >= height + 2 then
+      row = sel_top - 1 - (height + 2)
+    elseif below >= 6 or above >= 6 then
+      if below >= above then
+        height = math.min(height, below - 2)
+        row = sel_bot
+      else
+        height = math.min(height, above - 2)
+        row = sel_top - 1 - (height + 2)
+      end
+    end
+  end
+  if not row then
+    row = math.floor((usable_bottom - height - 2) / 2)
+  end
+  row = math.max(0, math.min(row, math.max(0, usable_bottom - height - 2)))
+
+  local pbuf = api.nvim_create_buf(false, true)
+  vim.bo[pbuf].buftype = "nofile"
+  vim.bo[pbuf].bufhidden = "wipe"
+  vim.bo[pbuf].swapfile = false
+  vim.bo[pbuf].filetype = "markdown"
+
+  local win = api.nvim_open_win(pbuf, true, {
+    relative = "editor",
+    width = width,
+    height = height,
+    row = row,
+    col = col,
+    style = "minimal",
+    border = "rounded",
+    title = title,
+    title_pos = "left",
+    footer = " <C-s> / <CR> send · <Esc> / q cancel ",
+    footer_pos = "right",
+  })
+  vim.wo[win].wrap = true
+  vim.wo[win].linebreak = true
+  vim.wo[win].winhighlight = "Normal:Normal,FloatBorder:FloatBorder"
+  vim.cmd("startinsert")
+
+  local closed = false
+  local function finish(submit)
+    if closed then
+      return
+    end
+    closed = true
+    local text
+    if submit and api.nvim_buf_is_valid(pbuf) then
+      text = table.concat(api.nvim_buf_get_lines(pbuf, 0, -1, false), "\n")
+    end
+    vim.cmd("stopinsert")
+    if api.nvim_win_is_valid(win) then
+      api.nvim_win_close(win, true)
+    end
+    clear_ask_highlight(src_buf)
+    if api.nvim_win_is_valid(src_win) then
+      api.nvim_set_current_win(src_win)
+    end
+    if submit and text ~= nil then
+      on_submit(text)
+    end
+  end
+  api.nvim_create_autocmd({ "BufWipeout", "WinClosed" }, {
+    buffer = pbuf,
+    once = true,
+    callback = function()
+      clear_ask_highlight(src_buf)
+    end,
+  })
+  vim.keymap.set({ "n", "i" }, "<C-s>", function() finish(true) end, { buffer = pbuf, nowait = true, silent = true })
+  vim.keymap.set("n", "<CR>", function() finish(true) end, { buffer = pbuf, nowait = true, silent = true })
+  vim.keymap.set("n", "<Esc>", function() finish(false) end, { buffer = pbuf, nowait = true, silent = true })
+  vim.keymap.set("n", "q", function() finish(false) end, { buffer = pbuf, nowait = true, silent = true })
+  vim.keymap.set({ "n", "i" }, "<C-c>", function() finish(false) end, { buffer = pbuf, nowait = true, silent = true })
+end
+
 --- Send a prompt about lines l1..l2 of the current buffer to an agent, as a user message.
---- Without `prompt`, ask for one. With several agents connected, linked ones win, else pick.
+--- Without `prompt`, open a floating comment box while highlighting the selected lines.
+--- With several agents connected, linked ones win, else pick.
 ---@param l1 integer
 ---@param l2 integer
 ---@param prompt string|nil
@@ -418,6 +549,10 @@ function M.ask(l1, l2, prompt)
   if #list == 0 then
     return notify("not connected to an agent", vim.log.levels.WARN)
   end
+  if l1 > l2 then
+    l1, l2 = l2, l1
+  end
+  local win = vim.api.nvim_get_current_win()
   local b = vim.api.nvim_get_current_buf()
   local name = vim.api.nvim_buf_get_name(b)
   local lines = vim.api.nvim_buf_get_lines(b, l1 - 1, l2, false)
@@ -448,18 +583,24 @@ function M.ask(l1, l2, prompt)
   end
   local function with(c)
     if prompt and prompt ~= "" then
+      clear_ask_highlight(b)
       return send(c, prompt)
     end
-    vim.ui.input({ prompt = "Ask agent about " .. where .. ": " }, function(text)
+    highlight_ask(b, l1, l2)
+    local title = (" Ask %s (%s) "):format(c.desc.agent or "agent", where)
+    open_ask_prompt(win, b, l1, l2, title, function(text)
       send(c, text)
     end)
   end
   if #list == 1 then
     return with(list[1])
   end
+  highlight_ask(b, l1, l2)
   vim.ui.select(list, { prompt = "ryno: ask which agent", format_item = function(c) return label(c.desc) end }, function(c)
     if c then
       with(c)
+    else
+      clear_ask_highlight(b)
     end
   end)
 end

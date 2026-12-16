@@ -9,6 +9,7 @@ test:
 	nvim -l test/comment_test.lua 2>&1 | grep -E "FAIL|ALL OK|FAILED"
 	nvim -l test/pair_test.lua
 	nvim -l test/chat_test.lua
+	nvim -l test/ask_test.lua
 	bun test/core_test.ts
 	bun test/review_mode.ts
 	bun test/pair_mode.ts 2>&1 | grep -E "FAIL|ALL OK|FAILED"
