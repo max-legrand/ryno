@@ -312,9 +312,19 @@ Highlights (`hl` overrides them): `RynoChatUser`, `RynoChatAgent`, `RynoChatThin
 When the agent wants to edit a file, nvim opens a review buffer (the winbar lists the keys). In the
 default `unified` layout each hunk shows its removed lines (red, `-`) followed by the proposed lines
 (green, `+`), all real buffer lines. The `split` layout puts the original in a left pane and the
-proposed text on the right, in native diff mode (`]c`/`[c`, folds and `diffopt` work as usual; on
-Neovim 0.12+ try `set diffopt+=inline:word`). Switch at any time with `<leader>il` / `:RynoLayout`;
-the review keys work in both panes. Set the starting layout with `layout = "unified" | "split"`.
+proposed text on the right, in native diff mode (on Neovim 0.12+ try `set diffopt+=inline:word`).
+Switch at any time with `<leader>il` / `:RynoLayout`; the review keys work in both panes. Set the
+starting layout with `layout = "unified" | "split"`.
+
+Unified shows original and proposed source line numbers side by side in the gutter. These numbers
+refer to the incoming edit and stay stable as you decide hunks. Long unchanged stretches start
+folded, using `diffopt`'s `context` setting (six lines by default). Open a fold with `zo`, or show
+everything with `zR`. Set `unified_line_numbers = false` or `unified_folds = false` to disable either feature.
+
+Try `unified_style = "pierre"` for a [Pierre-inspired](https://diffs.com) preset: slim colored
+bars instead of `+`/`-` signs, distinct red and green row backgrounds, stronger emphasis on changed
+words, and fold headers like `⋯ 42 unchanged lines`. It uses your colorscheme and doesn't change
+review keys or decisions. The default is `unified_style = "classic"`.
 
 | key (buffer-local, only during a review) | action |
 | --- | --- |

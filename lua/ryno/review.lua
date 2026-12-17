@@ -63,13 +63,24 @@ local function hl()
   set("RynoDelete", { bg = del_bg })
   set("RynoAddText", { bg = add_text_bg })
   set("RynoDeleteText", { bg = del_text_bg })
+  local add_hue = get("Added").fg or get("DiffAdd").fg or 0x40c060
+  local del_hue = get("Removed").fg or get("DiffDelete").fg or 0xe05050
+  -- Keep the red/green distinction even when the theme's diff foregrounds are muted or similar.
+  -- These are background-only: changed rows should be readable without looking at the gutter.
+  local green = blend(add_hue, 0x35c46a, 0.40)
+  local red = blend(del_hue, 0xf05a61, 0.40)
+  local row_tint = vim.o.background == "light" and 0.19 or 0.24
+  set("RynoPierreAdd", { bg = blend(green, base, row_tint) })
+  set("RynoPierreDelete", { bg = blend(red, base, row_tint) })
+  set("RynoPierreAddText", { bg = blend(green, base, 0.43) })
+  set("RynoPierreDeleteText", { bg = blend(red, base, 0.43) })
   set("RynoAddDone", { bg = change_bg })
   -- indentation-only lines: just a sign and the changed indentation, no full-line tint
   set("RynoIndent", { bg = blend(get("Added").fg or get("DiffAdd").fg or 0x40c060, base, 0.10) })
   set("RynoIndentSign", { fg = get("Comment").fg })
   -- signs for removed/added lines
-  set("RynoAddSign", { fg = get("Added").fg or get("DiffAdd").fg or 0x40c060 })
-  set("RynoDeleteSign", { fg = get("Removed").fg or get("DiffDelete").fg or 0xe05050 })
+  set("RynoAddSign", { fg = add_hue })
+  set("RynoDeleteSign", { fg = del_hue })
   -- rejected hunks: the original text stays (✗ signs), the rejected proposal is shown struck through
   set("RynoRejected", { fg = get("Comment").fg, strikethrough = true })
   set("RynoRejectedSign", { fg = get("DiagnosticError").fg or get("ErrorMsg").fg, bold = true })
@@ -359,7 +370,7 @@ local WINBAR_EXPR = "%{%v:lua.RynoReviewWinbar()%}"
 -- ───────────────────────── views: which buffer row shows what ─────────────────────────
 --
 -- A view is a window + buffer + row map. `rows[row]` (1-based) is one of:
---   { i = k }                                               unchanged line k of the original
+--   { i = k, new_line = n }                                 unchanged line k of the original (n in the proposal)
 --   { h = hunk, side = s, i = k }                           line k of h.old ("old") or h.new ("new")
 --   { h = hunk, side = "new", i = k, old_i = m, context = true } identical paired line inside a hunk
 -- `first[h]` / `count[h]` are the rows a hunk occupies; a hunk with no rows in a view (e.g. a pure
@@ -397,22 +408,46 @@ end
 
 --- Lay out the original lines around the hunks; `body(h)` adds each hunk's rows.
 local function build(v, r, body)
-  local pos = 1
+  local pos, delta = 1, 0
+  local function context_until(last)
+    for i = pos, last do add_row(v, r.old[i], { i = i, new_line = i + delta }) end
+  end
   for _, h in ipairs(r.hunks) do
     local first = h.a_count > 0 and h.a_start or (h.a_start + 1)
-    for i = pos, first - 1 do add_row(v, r.old[i], { i = i }) end
+    context_until(first - 1)
     v.first[h] = #v.lines + 1
     body(h)
     v.count[h] = #v.lines + 1 - v.first[h]
     pos = first + h.a_count
+    delta = delta + h.b_count - h.a_count
   end
-  for i = pos, #r.old do add_row(v, r.old[i], { i = i }) end
+  context_until(#r.old)
 end
 
 local function match_lines(h)
   if not h.new_spans then
-    h.old_spans, h.new_spans, h.matches = diff.inline_hunk(h.old, h.new)
+    h.old_spans, h.new_spans, h.matches, h.match_scores = diff.inline_hunk(h.old, h.new)
   end
+end
+
+local function is_continuation(line)
+  local trimmed = line:gsub("%s+$", "")
+  return trimmed:match("[%(%[%{,\\]$") ~= nil or trimmed:match("%s[%+%-%*/&|=?]+$") ~= nil
+end
+
+--- Detect a pure insertion right before a 1-to-1 edited tail (e.g. a new helper above an edited
+--- function signature), while refusing wrapped/split lines so `-` is never wedged inside `+`.
+local function prefix_insertion_split(h, o1, o2, n1, n2)
+  local o_count, n_count = o2 - o1 + 1, n2 - n1 + 1
+  if o_count <= 0 or n_count <= o_count then return nil end
+  local split = n2 - o_count + 1
+  if is_continuation(h.new[split - 1]) then return nil end
+  for offset = 0, o_count - 1 do
+    local oi, ni = o1 + offset, split + offset
+    if h.matches[oi] ~= ni or (h.match_scores[oi] or 0) < 0.65 then return nil end
+    if h.old[oi]:match("^%s*") ~= h.new[ni]:match("^%s*") then return nil end
+  end
+  return split
 end
 
 local function unified_view(r, v)
@@ -425,43 +460,53 @@ local function unified_view(r, v)
       for k, l in ipairs(h.new) do add_row(v, l, { h = h, side = "new", i = k }) end
     else
       match_lines(h)
-      local olds, i, j = shown_old(h), 1, 1
-      local function old_until(stop)
-        while i <= #olds and olds[i] < stop do
-          local k = olds[i]
-          add_row(v, h.old[k], { h = h, side = "old", i = k })
-          i = i + 1
-        end
-      end
-      local function new_until(stop)
-        while j < stop do
-          add_row(v, h.new[j], { h = h, side = "new", i = j })
-          j = j + 1
-        end
-      end
-      -- Show insertions before the line they precede, then the old/new replacement together.
-      -- Collapse identical paired lines (e.g. unchanged lines inside a coalesced hunk) into a
-      -- single unhighlighted context row while keeping them inside the hunk for accept/reject.
-      for k = 1, #h.old do
-        local paired = h.matches[k]
-        if paired then
-          old_until(k)
-          new_until(paired)
-          if h.old[k] == h.new[paired]
-            and not (h.old_moved and h.old_moved[k])
-            and not (h.new_moved and h.new_moved[paired])
-          then
-            if i <= #olds and olds[i] == k then i = i + 1 end
-            j = paired + 1
-            add_row(v, h.new[paired], { h = h, side = "new", i = paired, old_i = k, context = true })
-          else
-            old_until(k + 1)
-            new_until(paired + 1)
+      shown_old(h)
+      local o_pos, n_pos = 1, 1
+      local function emit_old(a, b)
+        for k = a, b do
+          if not (h.old_moved and h.old_moved[k]) then
+            add_row(v, h.old[k], { h = h, side = "old", i = k })
           end
         end
       end
-      old_until(#h.old + 1)
-      new_until(#h.new + 1)
+      local function emit_new(a, b)
+        for k = a, b do
+          add_row(v, h.new[k], { h = h, side = "new", i = k })
+        end
+      end
+      local function flush(o_end, n_end)
+        local split = prefix_insertion_split(h, o_pos, o_end, n_pos, n_end)
+        if split then
+          emit_new(n_pos, split - 1)
+          emit_old(o_pos, o_end)
+          emit_new(split, n_end)
+        else
+          emit_old(o_pos, o_end)
+          emit_new(n_pos, n_end)
+        end
+        o_pos, n_pos = o_end + 1, n_end + 1
+      end
+      -- Split a hunk only on exact unchanged lines (inside coalesced hunks) and folded re-indents.
+      -- Keep removed lines grouped before added lines within each change block so multi-line
+      -- wraps, unwraps, and rewrites read top-to-bottom without interleaving.
+      for k = 1, #h.old do
+        local moved = h.old_moved and h.old_moved[k]
+        local paired = h.matches[k]
+        if moved and moved >= n_pos then
+          flush(k - 1, moved - 1)
+          add_row(v, h.new[moved], { h = h, side = "new", i = moved })
+          o_pos, n_pos = k + 1, moved + 1
+        elseif paired and paired >= n_pos
+          and h.old[k] == h.new[paired]
+          and not (h.old_moved and h.old_moved[k])
+          and not (h.new_moved and h.new_moved[paired])
+        then
+          flush(k - 1, paired - 1)
+          add_row(v, h.new[paired], { h = h, side = "new", i = paired, old_i = k, context = true })
+          o_pos, n_pos = k + 1, paired + 1
+        end
+      end
+      flush(#h.old, #h.new)
     end
   end)
 end
@@ -496,6 +541,90 @@ end
 --- Row a hunk is shown at in view `v` (its first row, or where it sits when it has none there).
 local function hunk_row(v, h)
   return math.max(1, math.min(v.first[h], line_count(v)))
+end
+
+-- The unified gutter shows source coordinates, not positions in the mixed review buffer.
+-- Keep the proposal coordinates stable as hunks are accepted or rejected, like line comments.
+_G.RynoReviewLineNumbers = function()
+  local r = M.active
+  if not r or r.layout ~= "unified" or api.nvim_get_current_win() ~= r.win then return "" end
+  local e = vim.v.virtnum == 0 and r.main.rows[vim.v.lnum]
+  local old, new
+  if e and e.h then
+    local h = e.h
+    local old_i = e.side == "old" and e.i or e.old_i
+    if not old_i and e.side == "new" and h.state == "pending" and h.new_moved then
+      old_i = h.new_moved[e.i]
+    end
+    if old_i then old = h.a_start + old_i - 1 end
+    if e.side == "new" then new = h.b_start + e.i - 1 end
+  elseif e then
+    old, new = e.i, e.new_line
+  end
+  return ("%" .. r.old_width .. "s %" .. r.new_width .. "s "):format(old or "", new or "")
+end
+
+_G.RynoReviewFold = function()
+  local r = M.active
+  local folds = r and r.layout == "unified" and r.main and r.main.folds
+  return folds and api.nvim_get_current_win() == r.win and folds[vim.v.lnum] or 0
+end
+
+_G.RynoReviewFoldText = function()
+  return (" ⋯ %d unchanged lines "):format(vim.v.foldend - vim.v.foldstart + 1)
+end
+
+local function unified_folds(r, v)
+  local context = math.max(1, tonumber(vim.o.diffopt:match("context:(%d+)")) or 6)
+  local folds, first = {}, 1
+  local function fold_until(last)
+    if first >= last then return end
+    for row = first, last do folds[row] = 1 end
+  end
+  for _, h in ipairs(r.hunks) do
+    -- Even a decided deletion with no rows needs a visible navigation/undo anchor.
+    local start = hunk_row(v, h)
+    fold_until(start - context - 1)
+    first = math.max(first, start + math.max(1, v.count[h]) + context)
+  end
+  fold_until(#v.lines)
+  v.folds = folds
+end
+
+local function unified_window(r)
+  local w = vim.wo[r.win][0]
+  local opts = {}
+  if M.config.unified_line_numbers ~= false then
+    opts.number = true
+    opts.numberwidth = r.old_width + r.new_width + 2
+    opts.statuscolumn = "%C%s%{v:lua.RynoReviewLineNumbers()}"
+  end
+  if M.config.unified_folds ~= false then
+    opts.foldexpr = "v:lua.RynoReviewFold()"
+    opts.foldmethod = "expr"
+    opts.foldlevel = 0
+    opts.foldenable = true
+    if w.foldcolumn == "0" then opts.foldcolumn = "1" end
+    if r.pierre then opts.foldtext = "v:lua.RynoReviewFoldText()" end
+  end
+  r.unified_options = {}
+  for k in pairs(opts) do r.unified_options[k] = w[k] end
+  -- Set the expression before enabling expression folds.
+  if opts.foldexpr then w.foldexpr = opts.foldexpr end
+  for k, value in pairs(opts) do w[k] = value end
+  if opts.foldtext then
+    r.unified_options.fillchars = w.fillchars
+    api.nvim_win_call(r.win, function() vim.opt_local.fillchars:append({ fold = " " }) end)
+  end
+end
+
+local function restore_unified_window(r)
+  if not r.unified_options then return end
+  if api.nvim_win_is_valid(r.win) and api.nvim_win_get_buf(r.win) == r.buf then
+    local w = vim.wo[r.win][0]
+    for k, value in pairs(r.unified_options) do w[k] = value end
+  end
+  r.unified_options = nil
 end
 
 local function hunk_at_row(r, v, row)
@@ -653,7 +782,7 @@ local function spans_hl(buf, row0, spans, group)
 end
 
 --- One row of the unified view: removed lines red, proposed lines green, word changes emphasised.
-local function decorate_unified(v, row, e)
+local function decorate_unified(r, v, row, e)
   local h, buf, row0 = e.h, v.buf, row - 1
   if h.state == "accepted" then
     line_hl(buf, row0, "RynoAddDone")
@@ -668,9 +797,9 @@ local function decorate_unified(v, row, e)
   elseif e.context then
     return
   elseif e.side == "old" then
-    line_hl(buf, row0, "RynoDelete")
-    sign(buf, row0, "-", "RynoDeleteSign")
-    spans_hl(buf, row0, h.old_spans[e.i], "RynoDeleteText")
+    line_hl(buf, row0, r.pierre and "RynoPierreDelete" or "RynoDelete")
+    sign(buf, row0, r.pierre and "▎" or "-", "RynoDeleteSign")
+    spans_hl(buf, row0, h.old_spans[e.i], r.pierre and "RynoPierreDeleteText" or "RynoDeleteText")
   else
     local from = h.new_moved and h.new_moved[e.i]
     if from then
@@ -682,9 +811,9 @@ local function decorate_unified(v, row, e)
       end
       return
     end
-    line_hl(buf, row0, "RynoAdd")
-    sign(buf, row0, "+", "RynoAddSign")
-    spans_hl(buf, row0, h.new_spans[e.i], "RynoAddText")
+    line_hl(buf, row0, r.pierre and "RynoPierreAdd" or "RynoAdd")
+    sign(buf, row0, r.pierre and "▎" or "+", "RynoAddSign")
+    spans_hl(buf, row0, h.new_spans[e.i], r.pierre and "RynoPierreAddText" or "RynoAddText")
   end
 end
 
@@ -710,8 +839,17 @@ end
 
 local function render(r)
   r.main = new_view(r.win, r.buf)
-  if r.layout == "split" then proposed_view(r, r.main) else unified_view(r, r.main) end
+  if r.layout == "split" then
+    proposed_view(r, r.main)
+  else
+    unified_view(r, r.main)
+    if M.config.unified_folds ~= false then unified_folds(r, r.main) end
+  end
   set_lines(r.buf, r.main.lines)
+  if r.layout == "unified" and not r.unified_options and api.nvim_win_is_valid(r.win)
+      and api.nvim_win_get_buf(r.win) == r.buf then
+    unified_window(r)
+  end
   api.nvim_buf_clear_namespace(r.buf, ns, 0, -1)
   if r.left then
     local lw = r.left.win
@@ -734,7 +872,7 @@ local function render(r)
     end
   else
     for row, e in pairs(r.main.rows) do
-      if e.h then decorate_unified(r.main, row, e) end
+      if e.h then decorate_unified(r, r.main, row, e) end
     end
     for _, h in ipairs(r.hunks) do
       if h.state == "rejected" and (h.comment or r.main.count[h] == 0) then
@@ -791,7 +929,7 @@ local function goto_row(v, row)
   if not api.nvim_win_is_valid(v.win) then return end
   api.nvim_win_set_cursor(v.win, { math.max(1, math.min(row, api.nvim_buf_line_count(v.buf))), 0 })
   api.nvim_win_call(v.win, function()
-    vim.cmd("normal! zz")
+    vim.cmd("normal! zvzz")
   end)
 end
 
@@ -811,6 +949,7 @@ local function toggle_layout(r)
   local v = current_view(r)
   local e = v.rows[cursor_row(v)] or {}
   local h = hunk_at_cursor(r)
+  restore_unified_window(r)
   close_split(r)
   r.layout = r.layout == "split" and "unified" or "split"
   if r.layout == "split" then open_split(r) end
@@ -900,6 +1039,7 @@ end
 -- ───────────────────────── lifecycle ─────────────────────────
 
 local function cleanup(r)
+  pcall(restore_unified_window, r)
   pcall(close_split, r)
   pcall(api.nvim_del_augroup_by_name, "RynoReview")
   if r.buf and api.nvim_buf_is_valid(r.buf) then
@@ -1248,8 +1388,10 @@ local function begin(r)
   hl()
   r.old, r.old_nl = diff.split(r.msg.original or "")
   r.new, r.new_nl = diff.split(r.msg.proposed)
+  r.old_width, r.new_width = #tostring(#r.old), #tostring(#r.new)
   r.hunks = diff.hunks(r.old, r.new, { merge_gap = M.config.merge_gap })
   r.layout = LAYOUTS[M.config.layout] and M.config.layout or "unified"
+  r.pierre = M.config.unified_style == "pierre"
 
   if #r.hunks == 0 then -- only the trailing newline differs: nothing to review line-wise
     r.scratch = false

@@ -29,6 +29,9 @@ local defaults = {
   -- as removed + added: the old copy is hidden and the new line keeps its normal background, with an
   -- indent sign and only the added/removed indentation tinted. false = show them like any other change.
   fold_reindent = true,
+  unified_line_numbers = true,
+  unified_folds = true,
+  unified_style = "classic", -- or "pierre"
   -- Don't auto-connect nvims that were opened as a throwaway $EDITOR (`jj desc`, `git commit`, rebase
   -- todo...), so they never steal a review. Decided once from the files nvim was started with.
   -- Manual :RynoConnect / :RynoLink still work. Also off when $RYNO_DISABLE is set.

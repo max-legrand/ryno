@@ -215,5 +215,133 @@ review.accept_hunk()
 ok(sent and sent.action == "accept" and sent.accepted == 1 and sent.total == 1,
   "accepting from a collapsed context row accepts the whole coalesced hunk")
 
+-- 10. Unified gutter uses actual file coordinates, and folds hide only unchanged stretches.
+local function source_numbers(row)
+  local rendered = api.nvim_eval_statusline(vim.wo[r.win].statuscolumn, {
+    winid = r.win, use_statuscol_lnum = row,
+  }).str
+  return rendered:sub(-(r.old_width + r.new_width + 2))
+end
+local win = api.nvim_get_current_win()
+local saved_diffopt = vim.o.diffopt
+vim.opt.diffopt:append("context:2")
+vim.wo[win].number, vim.wo[win].statuscolumn = false, "%l"
+vim.wo[win].foldmethod, vim.wo[win].foldenable = "marker", false
+local old = {}
+for i = 1, 40 do old[i] = "line " .. i end
+local new = vim.deepcopy(old)
+new[20] = "replacement"
+table.insert(new, 21, "extra line")
+r = start("l8", table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n")
+ok(source_numbers(19) == "19 19 " and source_numbers(20) == "20    "
+  and source_numbers(21) == "   20 " and source_numbers(23) == "21 22 ", "unified gutter shows source numbers")
+ok(vim.fn.foldclosedend(1) == 17 and vim.fn.foldclosed(18) == -1 and vim.fn.foldclosed(21) == -1
+  and vim.fn.foldclosed(25) == 25, "unified context folds respect diffopt and keep changes visible")
+vim.cmd("normal! zR")
+ok(vim.fn.foldclosed(1) == -1, "ordinary fold commands reveal the original buffer text")
+api.nvim_feedkeys(api.nvim_replace_termcodes("<leader>il", true, false, true), "x", false)
+ok(r.layout == "split" and vim.wo[r.win].statuscolumn == "%l" and not vim.wo[r.win].number,
+  "split does not use the unified gutter")
+api.nvim_feedkeys(api.nvim_replace_termcodes("<leader>il", true, false, true), "x", false)
+ok(r.layout == "unified" and vim.fn.foldclosedend(1) == 17, "returning to unified restores context folds")
+review.reject_all()
+ok(vim.wo[win].statuscolumn == "%l" and not vim.wo[win].number, "review restores the window gutter")
+ok(vim.wo[win].foldmethod == "marker" and not vim.wo[win].foldenable, "review restores window folding options")
+
+cfg.confirm_send = true
+new = vim.deepcopy(old)
+table.remove(new, 20)
+r = start("l9", table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n")
+review.accept_hunk()
+ok(vim.fn.foldclosed(20) == -1 and source_numbers(20) == "21 20 ",
+  "accepted deletion has a visible anchor and retains source numbering")
+api.nvim_feedkeys(api.nvim_replace_termcodes("<leader>iu", true, false, true), "x", false)
+ok(r.hunks[1].state == "pending" and source_numbers(20) == "20    ", "undo restores the deleted source row")
+review.reject_all()
+
+-- 11. Pierre is a unified-only preset; it doesn't change what is being reviewed.
+local function has_mark(buf, row, field, value)
+  for _, mark in ipairs(row_marks(buf, row)) do
+    if mark[4][field] == value then return true end
+  end
+  return false
+end
+local function toggle()
+  api.nvim_feedkeys(api.nvim_replace_termcodes("<leader>il", true, false, true), "x", false)
+end
+local saved_foldtext = vim.wo[win].foldtext
+vim.wo[win].fillchars = "fold:.,diff:-"
+cfg.unified_style = "pierre"
+-- A theme with identical sign colors still needs visibly distinct row backgrounds.
+api.nvim_set_hl(0, "Added", { fg = 0x808080 })
+api.nvim_set_hl(0, "Removed", { fg = 0x808080 })
+new = vim.deepcopy(old)
+new[20] = "line twenty"
+r = start("l10", table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n")
+ok(vim.fn.foldtextresult(1) == " ⋯ 17 unchanged lines " and vim.opt_local.fillchars:get().fold == " ",
+  "Pierre uses a compact label for folded context")
+ok(has_mark(r.buf, 20, "sign_text", "▎ ") and has_mark(r.buf, 21, "sign_text", "▎ "), "Pierre renders colored bars")
+ok(has_mark(r.buf, 20, "hl_group", "RynoPierreDelete") and has_mark(r.buf, 20, "hl_group", "RynoPierreDeleteText")
+  and has_mark(r.buf, 21, "hl_group", "RynoPierreAdd") and has_mark(r.buf, 21, "hl_group", "RynoPierreAddText"),
+  "Pierre uses separate whole-line and inline highlights")
+local add_hl = api.nvim_get_hl(0, { name = "RynoPierreAdd" })
+local del_hl = api.nvim_get_hl(0, { name = "RynoPierreDelete" })
+local function channel(rgb, shift) return bit.band(bit.rshift(rgb, shift), 0xff) end
+ok(channel(add_hl.bg, 8) - channel(del_hl.bg, 8) >= 10 and channel(del_hl.bg, 16) - channel(add_hl.bg, 16) >= 10
+  and not add_hl.fg and not del_hl.fg, "Pierre row backgrounds distinguish add/delete without changing syntax colors")
+toggle()
+ok(vim.wo[r.win].foldtext == saved_foldtext, "split keeps its normal fold text")
+ok(vim.opt_local.fillchars:get().fold ~= " ", "split does not use the Pierre fill character")
+ok(has_mark(r.buf, 20, "sign_text", "+ "), "split keeps its regular sign")
+toggle()
+ok(vim.fn.foldtextresult(1) == " ⋯ 17 unchanged lines ", "Pierre fold label returns in unified")
+review.accept_all()
+ok(sent and sent.action == "accept" and vim.wo[win].foldtext == saved_foldtext and vim.opt_local.fillchars:get().fold == ".",
+  "Pierre leaves the review decision and normal window options intact")
+vim.o.diffopt = saved_diffopt
+cfg.unified_style = nil
+cfg.confirm_send = nil
+
+-- 12. Breaking a line across multiple lines keeps the removed line above the whole added block,
+--     even when a middle or trailing parameter line matches the original line's tokens.
+local single_call = "return compute(first_arg, very_long_middle_parameter_name, last_arg)"
+local wrapped_call = table.concat({
+  "return compute(",
+  "    first_arg,",
+  "    very_long_middle_parameter_name,",
+  "    last_arg,",
+  ")",
+}, "\n")
+r = start("l11", single_call .. "\n", wrapped_call .. "\n")
+ok(table.concat(api.nvim_buf_get_lines(r.buf, 0, -1, false), "\n") == single_call .. "\n" .. wrapped_call,
+  "wrapped function params keep removed line above all added lines")
+review.reject_all()
+
+local tail_single = "return compute(a, b, very_long_trailing_parameter_name_here)"
+local tail_wrapped = table.concat({
+  "return compute(",
+  "    a,",
+  "    b,",
+  "    very_long_trailing_parameter_name_here)",
+}, "\n")
+r = start("l12", tail_single .. "\n", tail_wrapped .. "\n")
+ok(table.concat(api.nvim_buf_get_lines(r.buf, 0, -1, false), "\n") == tail_single .. "\n" .. tail_wrapped,
+  "wrapped params with long final line still keep removed line first")
+review.reject_all()
+
+-- Unwrapping multiple lines into one keeps all removed lines grouped above the added line.
+r = start("l13", wrapped_call .. "\n", single_call .. "\n")
+ok(table.concat(api.nvim_buf_get_lines(r.buf, 0, -1, false), "\n") == wrapped_call .. "\n" .. single_call,
+  "unwrapped function params keep all removed lines above added line")
+review.reject_all()
+
+-- Multi-line block replacement groups removed lines before added lines instead of interleaving.
+local block_old = "local a = foo(1)\nlocal b = bar(2)\nlocal c = baz(3)"
+local block_new = "local a = foo(1, true)\nlocal mid = check(a)\nlocal b = bar(2, true)\nlocal c = baz(3, true)"
+r = start("l14", block_old .. "\n", block_new .. "\n")
+ok(table.concat(api.nvim_buf_get_lines(r.buf, 0, -1, false), "\n") == block_old .. "\n" .. block_new,
+  "multi-line replacement groups removed block before added block")
+review.reject_all()
+
 print(fails == 0 and "ALL OK" or (fails .. " FAILED"))
 os.exit(fails == 0 and 0 or 1)
